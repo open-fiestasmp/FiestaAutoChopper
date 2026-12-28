@@ -36,10 +36,10 @@ public final class FiestaAutoChopper extends JavaPlugin implements Listener, Com
     private final Set<UUID> disabledPlayers = new HashSet<>();
     private final Set<UUID> activePlayers = new HashSet<>();
     private int maxTreeLogs;
+    private int maxTreeLeaves;
     private int maxHorizontalRadius;
     private int maxVerticalRadius;
-    private int logsPerTick;
-    private int leafCheckRadius;
+    private int blocksPerTick;
     private boolean requireNaturalLeaves;
     private boolean requireNaturalSoilRoot;
 
@@ -60,10 +60,14 @@ public final class FiestaAutoChopper extends JavaPlugin implements Listener, Com
 
     private void loadSettings() {
         maxTreeLogs = bounded("max-tree-logs", 256, 16, 512);
+        maxTreeLeaves = bounded("max-tree-leaves", 1024, 16, 4096);
         maxHorizontalRadius = bounded("max-horizontal-radius", 24, 4, 48);
         maxVerticalRadius = bounded("max-vertical-radius", 48, 8, 96);
-        logsPerTick = bounded("logs-per-tick", 12, 1, 32);
-        leafCheckRadius = bounded("leaf-check-radius", 4, 1, 6);
+        int configuredBlocksPerTick = getConfig().getInt("blocks-per-tick", getConfig().getInt("logs-per-tick", 12));
+        blocksPerTick = configuredBlocksPerTick < 1 || configuredBlocksPerTick > 32 ? 12 : configuredBlocksPerTick;
+        if (blocksPerTick != configuredBlocksPerTick) {
+            getLogger().warning("blocks-per-tick is outside the safe range; using 12.");
+        }
         requireNaturalLeaves = getConfig().getBoolean("require-natural-leaves", true);
         requireNaturalSoilRoot = getConfig().getBoolean("require-natural-soil-root", true);
     }
@@ -191,7 +195,7 @@ public final class FiestaAutoChopper extends JavaPlugin implements Listener, Com
             activePlayers.remove(id);
             return;
         }
-        if (scan.status() != ScanStatus.TREE || scan.logs().isEmpty()) {
+        if (scan.status() != ScanStatus.TREE || (scan.logs().isEmpty() && scan.leaves().isEmpty())) {
             activePlayers.remove(id);
             return;
         }
@@ -200,7 +204,18 @@ public final class FiestaAutoChopper extends JavaPlugin implements Listener, Com
         logs.sort(Comparator.comparingInt(Block::getY).reversed()
             .thenComparingInt(Block::getX)
             .thenComparingInt(Block::getZ));
-        new ChopTask(player, origin, origin.type(), logs).runTaskTimer(this, 1L, 1L);
+        List<Block> leaves = new ArrayList<>(scan.leaves());
+        leaves.sort(Comparator.comparingInt(Block::getY).reversed()
+            .thenComparingInt(Block::getX)
+            .thenComparingInt(Block::getZ));
+        List<BreakTarget> targets = new ArrayList<>(leaves.size() + logs.size());
+        for (Block leaf : leaves) {
+            targets.add(new BreakTarget(leaf, leaf.getType()));
+        }
+        for (Block log : logs) {
+            targets.add(new BreakTarget(log, origin.type()));
+        }
+        new ChopTask(player, origin, targets).runTaskTimer(this, 1L, 1L);
     }
 
     private ScanResult scanTree(TreeOrigin origin) {
@@ -262,20 +277,24 @@ public final class FiestaAutoChopper extends JavaPlugin implements Listener, Com
             }
         }
 
-        if (incomplete || found.isEmpty()) {
+        if (incomplete) {
             return ScanResult.notTree();
         }
         if (requireNaturalSoilRoot && !hasNaturalRoot(world, found, virtualOrigin)) {
             return ScanResult.notTree();
         }
-        if (requireNaturalLeaves && !hasNaturalLeaves(world, found, virtualOrigin)) {
+        LeafScanResult leafScan = collectNaturalLeaves(world, found, virtualOrigin, origin.type());
+        if (leafScan.status() == ScanStatus.TOO_LARGE) {
+            return ScanResult.tooLarge();
+        }
+        if (leafScan.status() == ScanStatus.NOT_TREE && requireNaturalLeaves) {
             return ScanResult.notTree();
         }
 
         List<Block> logs = found.stream()
             .map(pos -> world.getBlockAt(pos.x(), pos.y(), pos.z()))
             .toList();
-        return ScanResult.tree(logs);
+        return ScanResult.tree(logs, leafScan.leaves());
     }
 
     private void addLog(BlockPos pos, Set<BlockPos> found, ArrayDeque<BlockPos> frontier) {
@@ -332,55 +351,134 @@ public final class FiestaAutoChopper extends JavaPlugin implements Listener, Com
         return false;
     }
 
-    private boolean hasNaturalLeaves(World world, Set<BlockPos> logs, BlockPos origin) {
-        int minX = origin.x();
-        int minY = origin.y();
-        int minZ = origin.z();
-        int maxX = origin.x();
-        int maxY = origin.y();
-        int maxZ = origin.z();
-        for (BlockPos pos : logs) {
-            minX = Math.min(minX, pos.x());
-            minY = Math.min(minY, pos.y());
-            minZ = Math.min(minZ, pos.z());
-            maxX = Math.max(maxX, pos.x());
-            maxY = Math.max(maxY, pos.y());
-            maxZ = Math.max(maxZ, pos.z());
+    private LeafScanResult collectNaturalLeaves(World world, Set<BlockPos> logs, BlockPos origin, Material logType) {
+        Set<Material> allowedTypes = leafTypesFor(logType);
+        if (allowedTypes.isEmpty()) {
+            return LeafScanResult.notTree();
         }
 
-        minX -= leafCheckRadius;
-        minY = Math.max(world.getMinHeight(), minY - leafCheckRadius);
-        minZ -= leafCheckRadius;
-        maxX += leafCheckRadius;
-        maxY = Math.min(world.getMaxHeight() - 1, maxY + leafCheckRadius);
-        maxZ += leafCheckRadius;
-        long volume = (long) (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
-        if (volume > 50_000L) {
-            return false;
-        }
-
-        for (int chunkX = minX >> 4; chunkX <= maxX >> 4; chunkX++) {
-            for (int chunkZ = minZ >> 4; chunkZ <= maxZ >> 4; chunkZ++) {
-                if (!world.isChunkLoaded(chunkX, chunkZ)) {
-                    return false;
-                }
-            }
-        }
-
-        for (int x = minX; x <= maxX; x++) {
-            for (int z = minZ; z <= maxZ; z++) {
-                for (int y = minY; y <= maxY; y++) {
-                    Block block = world.getBlockAt(x, y, z);
-                    if (Tag.LEAVES.isTagged(block.getType())
-                        && block.getBlockData() instanceof Leaves leaves
-                        && !leaves.isPersistent()
-                        && leaves.getDistance() <= 6) {
-                        return true;
+        Set<BlockPos> leaves = new HashSet<>();
+        ArrayDeque<BlockPos> frontier = new ArrayDeque<>();
+        List<BlockPos> sources = new ArrayList<>(logs);
+        sources.add(origin);
+        for (BlockPos source : sources) {
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        if (dx == 0 && dy == 0 && dz == 0) {
+                            continue;
+                        }
+                        BlockPos neighbor = new BlockPos(source.x() + dx, source.y() + dy, source.z() + dz);
+                        ScanStatus status = addNaturalLeaf(world, neighbor, origin, logs, allowedTypes, leaves, frontier);
+                        if (status != ScanStatus.TREE) {
+                            return status == ScanStatus.TOO_LARGE
+                                ? LeafScanResult.tooLarge() : LeafScanResult.notTree();
+                        }
                     }
                 }
             }
         }
+
+        while (!frontier.isEmpty()) {
+            BlockPos current = frontier.removeFirst();
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        if (dx == 0 && dy == 0 && dz == 0) {
+                            continue;
+                        }
+                        BlockPos neighbor = new BlockPos(current.x() + dx, current.y() + dy, current.z() + dz);
+                        ScanStatus status = addNaturalLeaf(world, neighbor, origin, logs, allowedTypes, leaves, frontier);
+                        if (status != ScanStatus.TREE) {
+                            return status == ScanStatus.TOO_LARGE
+                                ? LeafScanResult.tooLarge() : LeafScanResult.notTree();
+                        }
+                    }
+                }
+            }
+        }
+
+        List<Block> leafBlocks = leaves.stream()
+            .map(pos -> world.getBlockAt(pos.x(), pos.y(), pos.z()))
+            .toList();
+        return leafBlocks.isEmpty() ? LeafScanResult.notTree() : LeafScanResult.tree(leafBlocks);
+    }
+
+    private ScanStatus addNaturalLeaf(World world, BlockPos pos, BlockPos origin, Set<BlockPos> logs,
+                                      Set<Material> allowedTypes, Set<BlockPos> leaves,
+                                      ArrayDeque<BlockPos> frontier) {
+        if (!isChunkLoaded(world, pos)) {
+            return ScanStatus.NOT_TREE;
+        }
+        if (leaves.contains(pos) || !isNaturalLeaf(world, pos, allowedTypes)
+            || !isNearScannedLog(pos, origin, logs)) {
+            return ScanStatus.TREE;
+        }
+        if (outsideBounds(pos, origin)) {
+            return ScanStatus.TOO_LARGE;
+        }
+        if (leaves.size() >= maxTreeLeaves) {
+            return ScanStatus.TOO_LARGE;
+        }
+        leaves.add(pos);
+        frontier.addLast(pos);
+        return ScanStatus.TREE;
+    }
+
+    private boolean isNearScannedLog(BlockPos leaf, BlockPos origin, Set<BlockPos> logs) {
+        if (isWithinLeafSupportRange(leaf, origin)) {
+            return true;
+        }
+        for (BlockPos log : logs) {
+            if (isWithinLeafSupportRange(leaf, log)) {
+                return true;
+            }
+        }
         return false;
+    }
+
+    private boolean isWithinLeafSupportRange(BlockPos leaf, BlockPos log) {
+        return Math.abs(leaf.x() - log.x()) <= 6
+            && Math.abs(leaf.y() - log.y()) <= 6
+            && Math.abs(leaf.z() - log.z()) <= 6;
+    }
+
+    private boolean isNaturalLeaf(World world, BlockPos pos, Set<Material> allowedTypes) {
+        if (pos.y() < world.getMinHeight() || pos.y() >= world.getMaxHeight()) {
+            return false;
+        }
+        Block block = world.getBlockAt(pos.x(), pos.y(), pos.z());
+        return allowedTypes.contains(block.getType())
+            && Tag.LEAVES.isTagged(block.getType())
+            && block.getBlockData() instanceof Leaves leafData
+            && !leafData.isPersistent()
+            && leafData.getDistance() <= 6;
+    }
+
+    private Set<Material> leafTypesFor(Material logType) {
+        Set<Material> leafTypes = new HashSet<>();
+        String logName = logType.name();
+        if (!logName.endsWith("_LOG")) {
+            return leafTypes;
+        }
+        String leafName = logName.substring(0, logName.length() - "_LOG".length()) + "_LEAVES";
+        addLeafMaterial(leafTypes, leafName);
+        if (logType == Material.OAK_LOG) {
+            addLeafMaterial(leafTypes, "AZALEA_LEAVES");
+            addLeafMaterial(leafTypes, "FLOWERING_AZALEA_LEAVES");
+        }
+        return leafTypes;
+    }
+
+    private void addLeafMaterial(Set<Material> leafTypes, String name) {
+        try {
+            Material material = Material.valueOf(name);
+            if (Tag.LEAVES.isTagged(material)) {
+                leafTypes.add(material);
+            }
+        } catch (IllegalArgumentException ignored) {
+            // The server version does not provide this leaf material.
+        }
     }
 
     private enum ScanStatus {
@@ -393,32 +491,46 @@ public final class FiestaAutoChopper extends JavaPlugin implements Listener, Com
 
     private record BlockPos(int x, int y, int z) { }
 
-    private record ScanResult(ScanStatus status, List<Block> logs) {
-        private static ScanResult tree(List<Block> logs) {
-            return new ScanResult(ScanStatus.TREE, logs);
+    private record BreakTarget(Block block, Material expectedType) { }
+
+    private record ScanResult(ScanStatus status, List<Block> logs, List<Block> leaves) {
+        private static ScanResult tree(List<Block> logs, List<Block> leaves) {
+            return new ScanResult(ScanStatus.TREE, logs, leaves);
         }
 
         private static ScanResult notTree() {
-            return new ScanResult(ScanStatus.NOT_TREE, List.of());
+            return new ScanResult(ScanStatus.NOT_TREE, List.of(), List.of());
         }
 
         private static ScanResult tooLarge() {
-            return new ScanResult(ScanStatus.TOO_LARGE, List.of());
+            return new ScanResult(ScanStatus.TOO_LARGE, List.of(), List.of());
+        }
+    }
+
+    private record LeafScanResult(ScanStatus status, List<Block> leaves) {
+        private static LeafScanResult tree(List<Block> leaves) {
+            return new LeafScanResult(ScanStatus.TREE, leaves);
+        }
+
+        private static LeafScanResult notTree() {
+            return new LeafScanResult(ScanStatus.NOT_TREE, List.of());
+        }
+
+        private static LeafScanResult tooLarge() {
+            return new LeafScanResult(ScanStatus.TOO_LARGE, List.of());
         }
     }
 
     private final class ChopTask extends BukkitRunnable {
         private final Player player;
         private final TreeOrigin origin;
-        private final Material expectedType;
-        private final List<Block> logs;
+        private final List<BreakTarget> targets;
         private int index;
 
-        private ChopTask(Player player, TreeOrigin origin, Material expectedType, List<Block> logs) {
+        private ChopTask(Player player, TreeOrigin origin, List<BreakTarget> targets) {
             this.player = player;
             this.origin = origin;
-            this.expectedType = expectedType;
-            this.logs = logs;
+            this.targets = targets;
         }
 
         @Override
@@ -431,14 +543,15 @@ public final class FiestaAutoChopper extends JavaPlugin implements Listener, Com
             }
 
             int processed = 0;
-            while (index < logs.size() && processed < logsPerTick) {
-                Block block = logs.get(index++);
+            while (index < targets.size() && processed < blocksPerTick) {
+                BreakTarget target = targets.get(index++);
+                Block block = target.block();
                 processed++;
                 if (!block.getWorld().isChunkLoaded(block.getX() >> 4, block.getZ() >> 4)) {
                     finish();
                     return;
                 }
-                if (block.getType() != expectedType) {
+                if (block.getType() != target.expectedType()) {
                     continue;
                 }
                 if (!player.breakBlock(block)) {
@@ -447,7 +560,7 @@ public final class FiestaAutoChopper extends JavaPlugin implements Listener, Com
                 }
             }
 
-            if (index >= logs.size()) {
+            if (index >= targets.size()) {
                 finish();
             }
         }

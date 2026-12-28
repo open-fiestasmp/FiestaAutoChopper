@@ -4,10 +4,10 @@ default-enabled: true
 
 # Hard safety limits. Trees beyond these bounds are left alone.
 max-tree-logs: 256
+max-tree-leaves: 1024
 max-horizontal-radius: 24
 max-vertical-radius: 48
-logs-per-tick: 12
-leaf-check-radius: 4
+blocks-per-tick: 12
 
 # Require a naturally grown leaf and a natural soil block below the tree.
 # This prevents ordinary wooden builds from being treated as trees.
