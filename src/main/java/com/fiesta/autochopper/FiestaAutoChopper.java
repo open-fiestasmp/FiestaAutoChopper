@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 
@@ -112,7 +113,7 @@ public final class FiestaAutoChopper extends JavaPlugin implements Listener, Com
             return true;
         }
 
-        String action = args.length == 0 ? "toggle" : args[0].toLowerCase();
+        String action = args.length == 0 ? "toggle" : args[0].toLowerCase(Locale.ROOT);
         switch (action) {
             case "on" -> setEnabled(player, true);
             case "off" -> setEnabled(player, false);
@@ -433,7 +434,11 @@ public final class FiestaAutoChopper extends JavaPlugin implements Listener, Com
             while (index < logs.size() && processed < logsPerTick) {
                 Block block = logs.get(index++);
                 processed++;
-                if (block.getType() != expectedType || block.getType().isAir()) {
+                if (!block.getWorld().isChunkLoaded(block.getX() >> 4, block.getZ() >> 4)) {
+                    finish();
+                    return;
+                }
+                if (block.getType() != expectedType) {
                     continue;
                 }
                 if (!player.breakBlock(block)) {

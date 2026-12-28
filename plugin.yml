@@ -3,6 +3,7 @@ version: 1.0.0
 main: com.fiesta.autochopper.FiestaAutoChopper
 api-version: '1.21'
 description: Opt-out tree chopping assistant for FiestaSMP.
+softdepend: [LandClaimPlugin]
 commands:
   autochopper:
     description: Toggle the tree chopping assistant.
