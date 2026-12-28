@@ -1,0 +1,18 @@
+# AutoChopper is enabled for players by default. The plugin only stores UUIDs
+# for players who opt out.
+default-enabled: true
+
+# Hard safety limits. Trees beyond these bounds are left alone.
+max-tree-logs: 256
+max-horizontal-radius: 24
+max-vertical-radius: 48
+logs-per-tick: 12
+leaf-check-radius: 4
+
+# Require a naturally grown leaf and a natural soil block below the tree.
+# This prevents ordinary wooden builds from being treated as trees.
+require-natural-leaves: true
+require-natural-soil-root: true
+
+# UUIDs are added here when a player disables AutoChopper.
+disabled-player-uuids: []
